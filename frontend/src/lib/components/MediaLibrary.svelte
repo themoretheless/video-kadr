@@ -153,7 +153,7 @@
 
   function openLegacy(entry: MediaEntry): void {
     setEditorMode('legacy')
-    openFromLibrary(entry)
+    void openFromLibrary(entry)
   }
 
   function beginEdit(entry: MediaEntry): void {

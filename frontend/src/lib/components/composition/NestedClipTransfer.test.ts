@@ -1,3 +1,4 @@
+import { authState } from '$lib/state/auth.svelte'
 import {agentSession} from '$lib/agent/session.svelte'
 import { serializeNativeClipboard,parseNativeClipboard } from '$lib/composition/nativeClipboardText'
 import { shortcutState } from '$lib/state/shortcuts.svelte'
@@ -13,7 +14,7 @@ import { addClip, addTrack, createComposition, registerSource } from '$lib/compo
 import { createGraphicClip } from '$lib/composition/graphicLayers'
 import { buildCompositionWireDocument } from '$lib/composition/payload'
 import { cuesToTextClips, parseSrt } from '$lib/subtitles/srt'
-vi.mock('$lib/api', () => ({ uploadFile: vi.fn(), editCompositionCaptions: vi.fn(), upgradeCompositionCaptions: vi.fn(), moveNativeNestedClips: vi.fn(), nestedDurations: vi.fn(async () => ({})), evaluateNestedFrame: vi.fn(async () => ({})) }))
+vi.mock('$lib/api', () => ({ planConcatConsolidation: vi.fn(), exportNestedVideo: vi.fn(), pollJob: vi.fn(), cancelJob: vi.fn(async () => {}), downloadFilmcraftVideo: vi.fn(), uploadFile: vi.fn(), deleteLibraryItem: vi.fn(async () => {}), editCompositionCaptions: vi.fn(), upgradeCompositionCaptions: vi.fn(), moveNativeNestedClips: vi.fn(), nestedDurations: vi.fn(async () => ({})), evaluateNestedFrame: vi.fn(async () => ({})) }))
 
 it('edits the selected file caption and keeps its submicrosecond clock through Undo', async () => {
   closeNestedComposition()
@@ -1385,4 +1386,87 @@ it('slips source material through native controls without moving the clip and su
   await vi.waitFor(()=>expect(nestedComposition.document!.compositions.root!.content.tracks[0]!.clips[0]).toMatchObject({placement:{sourceInTick:500000,sourceOutTick:2500000,timelineStartTick:1000000}}))
   expect(nestedHistory.past).toHaveLength(1);undoNestedComposition();expect(nestedComposition.document).toEqual(original)
  }finally{await unmount(component);target.remove();closeNestedComposition()}
+})
+
+it('renders selected video clips and replaces them in one undoable edit', async () => {
+  closeNestedComposition()
+  const source = structuredClone(fixture.nativeExtendedHeads[0]!.after) as unknown as api.NativeNestedProject
+  const content = source.compositions['new-timeline']!.content
+  const video = content.tracks.find(track => track.kind === 'video' && track.clips.length)!
+  if (video.kind !== 'video') throw new Error('missing video fixture')
+  const clip = video.clips[0]!
+  const clips = [0, 80_000].map((start, index) => ({
+    ...clip, id: index === 0 ? 'first' : 'last',
+    placement: { timelineStartTick: start, sourceInTick: 0, sourceOutTick: 40_000, speed: 1 },
+  }))
+  const project: api.NativeNestedProject = { schemaVersion: 1, root: 'root', compositions: {
+    root: { instances: [], content: { ...content, metadata: undefined, tracks: [{ ...video, clips, transitions: [] }] } },
+  } }
+  const previousToken = authState.token
+  authState.token = 'consolidation-owner'
+  nestedComposition.document = project
+  nestedComposition.activeCompositionId = 'root'
+  vi.mocked(api.planConcatConsolidation).mockResolvedValue({ project, survivor: 'first', startUs: 0, endUs: 120_000 })
+  vi.mocked(api.exportNestedVideo).mockResolvedValue({ jobId: 'consolidation-job', mode: 'video_audio', container: 'mkv' })
+  vi.mocked(api.pollJob).mockResolvedValue({ id: 'consolidation-job', status: 'done', result: { id: 'consolidated-output' } })
+  vi.mocked(api.downloadFilmcraftVideo).mockResolvedValue(new Blob(['video']))
+  vi.mocked(api.uploadFile).mockResolvedValue({ id: 'baked-source', url: '/files/sources/baked.mkv',
+    filename: 'baked.mkv', mediaType: 'video', duration: .12, width: content.canvas.width, height: content.canvas.height, acodec: 'pcm_f32le' })
+
+  const target = document.createElement('div')
+  document.body.append(target)
+  const app = mount(NestedClipTransfer, { target })
+  try {
+    await tick()
+    for (const id of ['first', 'last']) {
+      const checkbox = target.querySelector<HTMLInputElement>(`[data-clip-id="${id}"]`)!
+      checkbox.checked = true
+      checkbox.dispatchEvent(new Event('change', { bubbles: true }))
+      await tick()
+    }
+    const button = [...target.querySelectorAll('button')].find(button => button.textContent === 'Собрать клипы в видео')!
+    vi.mocked(api.planConcatConsolidation).mockImplementationOnce(async () => {
+      agentSession.lock = { owner: 'agent', reason: 'editing timeline', expiresAt: Date.now() + 10_000 }
+      return { project, survivor: 'first', startUs: 0, endUs: 120_000 }
+    })
+    button.click()
+    await vi.waitFor(() => expect(nestedHistory.error).toContain('История занята агентом'))
+    expect(nestedHistory.past).toHaveLength(0)
+    expect(button.disabled).toBe(true)
+    agentSession.lock = null
+    await tick()
+    expect(button.disabled).toBe(false)
+    const uploadsBeforeCancellation = vi.mocked(api.uploadFile).mock.calls.length
+    vi.mocked(api.cancelJob).mockClear()
+    vi.mocked(api.pollJob).mockImplementationOnce(async (jobId, onTick) => {
+      agentSession.lock = { owner: 'agent', reason: 'editing timeline', expiresAt: Date.now() + 10_000 }
+      onTick?.({ id: jobId, status: 'running' })
+      throw new Error('Expected the history guard to reject')
+    })
+    button.click()
+    await vi.waitFor(() => expect(api.cancelJob).toHaveBeenCalledWith('consolidation-job', 'consolidation-owner'))
+    expect(nestedHistory.past).toHaveLength(0)
+    expect(api.uploadFile).toHaveBeenCalledTimes(uploadsBeforeCancellation)
+    agentSession.lock = null
+    await tick()
+    vi.mocked(api.evaluateNestedFrame).mockImplementationOnce(async () => {
+      agentSession.lock = { owner: 'agent', reason: 'editing timeline', expiresAt: Date.now() + 10_000 }
+      return { entries: [] }
+    })
+    button.click()
+    await vi.waitFor(() => expect(api.deleteLibraryItem).toHaveBeenCalledWith('baked-source', authState.token))
+    expect(nestedHistory.past).toHaveLength(0)
+    agentSession.lock = null
+    await tick()
+    button.click()
+    await vi.waitFor(() => expect(nestedHistory.past).toHaveLength(1))
+    expect(nestedComposition.document!.compositions.root!.content.tracks[0]!.clips).toMatchObject([
+      { id: 'first', sourceId: 'baked-source', placement: { timelineStartTick: 0, sourceOutTick: 120_000 } },
+    ])
+    expect(api.exportNestedVideo).toHaveBeenCalledWith(project, 'root', 0, 120_000, {}, authState.token, undefined, 'video_audio')
+    undoNestedComposition()
+    expect(nestedComposition.document).toEqual(project)
+  } finally {
+    await unmount(app); target.remove(); closeNestedComposition(); authState.token = previousToken
+  }
 })

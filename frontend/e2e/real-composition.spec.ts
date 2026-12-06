@@ -49,7 +49,7 @@ test('real UI upload renders a composition and downloads a probeable file', asyn
   )
   await exportButton.click()
   const renderResponse = await renderResponsePromise
-  expect(renderResponse.status()).toBe(200)
+  expect(renderResponse.status()).toBe(202)
   const { jobId } = await renderResponse.json() as { jobId: string }
   expect(jobId).toMatch(/^[0-9a-f-]{36}$/)
 

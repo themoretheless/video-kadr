@@ -42,13 +42,29 @@ pub struct JobService;
 
 impl JobService {
     pub async fn transition(st: &AppState, jid: &str, event: JobEvent) -> bool {
-        match st.transition_job(jid, event).await {
-            Ok(applied) => applied,
-            Err(error) => {
-                tracing::error!(job.id = jid, %error, "persist job transition");
-                false
+        // A transient SQLite lock/file error at the terminal boundary used to
+        // leave the durable row `running` forever (the worker then exits and
+        // nothing reconciles until a restart). Retry the same idempotent event
+        // briefly; the transaction either commits once or not at all.
+        let key = uuid::Uuid::new_v4().to_string();
+        for attempt in 0..3u32 {
+            match st.transition_job_with_key(jid, event.clone(), &key).await {
+                Ok(applied) => return applied,
+                Err(error) => {
+                    tracing::error!(
+                        job.id = jid,
+                        attempt,
+                        %error,
+                        "persist job transition"
+                    );
+                    if attempt == 2 {
+                        return false;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25 << attempt)).await;
+                }
             }
         }
+        false
     }
 
     pub async fn mark_queued(st: &AppState, jid: &str) -> bool {

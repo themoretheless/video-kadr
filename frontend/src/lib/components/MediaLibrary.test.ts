@@ -1,6 +1,9 @@
 // @ts-expect-error Vitest's SSR condition exposes server-only mount; this test needs Svelte's client entry.
 import { mount, tick, unmount } from '../../../node_modules/svelte/src/index-client.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+// Load the lazy panels during test collection so their compilation cannot consume the DOM polling window.
+import '$lib/analysis/SourceShotReview.svelte'
+import '$lib/proxy/ProxyControls.svelte'
 
 import { state } from '$lib/state/store.svelte.js'
 import { authState } from '$lib/state/auth.svelte.js'

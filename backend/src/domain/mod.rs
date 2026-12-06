@@ -833,6 +833,7 @@ pub mod filmcraft_attribute_transfer;
 
 pub mod project_media;
 
+pub mod concat_consolidation;
 pub mod concat_media_slots;
 
 pub mod concat_registered_media;

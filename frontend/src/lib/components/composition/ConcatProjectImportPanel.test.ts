@@ -1,3 +1,4 @@
+import {Buffer} from 'node:buffer'
 import {readFileSync,writeFileSync} from 'node:fs'
 // @ts-expect-error Svelte client entry is required for mounted components under Vitest.
 import {mount,tick,unmount} from '../../../../node_modules/svelte/src/index-client.js'
@@ -445,7 +446,7 @@ it.each([false, true])('restores a Concat ZIP cover after filling a slot (oversi
   if (oversized) {
    const [file, token, signal] = vi.mocked(normalizeConcatTemplateCover).mock.calls[0]!
    expect(file.name).toBe('poster.jpg')
-   expect(new Uint8Array(await file.arrayBuffer())).toEqual(poster)
+   expect(Buffer.compare(new Uint8Array(await file.arrayBuffer()), poster)).toBe(0)
    expect(token).toBe('session')
    expect(signal.aborted).toBe(false)
   }

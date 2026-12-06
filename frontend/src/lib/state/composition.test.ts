@@ -1185,7 +1185,7 @@ describe('composition editor state', () => {
 
   it.each([
     ['VTT', 'WEBVTT\n\n00:01.125 --> 00:02.500\nHello'],
-    ['ASS', '[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.12,0:00:02.50,{\\pos(100,50)\\fad(100,0)\\k50}Hello'],
+    ['ASS', '[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.12,0:00:02.50,{\\pos(100,50)\\fad(100,0)\\frx30}Hello'],
   ])('imports %s through the same atomic edit and Undo', (_format, body) => {
     const before = JSON.stringify(compositionState.document)
     const report = vi.fn()
@@ -1608,6 +1608,45 @@ it('opens and saves nested projects without overwriting the local flat draft', a
   expect(compositionState.save.busy).toBe(false)
   closeNestedComposition()
   expect(JSON.stringify(compositionState.document)).toBe(original)
+})
+
+it('keeps nested edits that commit while a save is in flight', async () => {
+  addMediaInfoToComposition(video)
+  const document: api.NativeNestedProject = {
+    schemaVersion: 1, root: 'root', compositions: {
+      root: { content: buildCompositionRenderRequest(compositionState.document).composition, instances: [], durationUs: 1_000_000 },
+    },
+  }
+  const project: api.NestedCompositionProjectDto = { id: 'nested-race', name: 'Nested', schemaVersion: 2, mode: 'composition', document, sourceIds: [], revision: 7, createdAt: 1, updatedAt: 1 }
+  nestedComposition.document = document
+  nestedComposition.projectId = 'nested-race'
+  nestedComposition.revision = 7
+  nestedComposition.name = 'Nested'
+  let resolve!: (value: api.NestedCompositionProjectDto) => void
+  vi.mocked(api.updateNestedCompositionProject).mockImplementationOnce(
+    () => new Promise((done) => { resolve = done }),
+  )
+  const saving = saveCompositionProject()
+  const changed = { ...document, timelineOrder: ['root'] } as api.NativeNestedProject
+  nestedComposition.document = changed
+  nestedComposition.name = 'New title'
+  resolve({ ...project, revision: 8, document })
+  await saving
+  expect(nestedComposition.document).toEqual(changed)
+  expect(nestedComposition.name).toBe('New title')
+  expect(nestedComposition.document!.timelineOrder).toEqual(['root'])
+  expect(nestedComposition.revision).toBe(8)
+  expect(compositionState.save.error).toContain('остались локально')
+
+  vi.mocked(api.updateNestedCompositionProject).mockImplementationOnce(
+    () => new Promise((done) => { resolve = done }),
+  )
+  const savingAgain = saveCompositionProject()
+  closeNestedComposition()
+  resolve({ ...project, revision: 9 })
+  await savingAgain
+  expect(nestedComposition.projectId).toBeNull()
+  expect(nestedComposition.revision).toBeNull()
 })
 
 

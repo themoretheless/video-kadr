@@ -84,7 +84,7 @@ fn derived_source_reference(value: &Value, id: &str) -> bool {
         _ => false,
     }
 }
-fn visual_dependency(value: &Value) -> bool {
+pub(super) fn visual_dependency(value: &Value) -> bool {
     match value {
         Value::Object(values) => values.iter().any(|(key, value)| {
             matches!(key.as_str(), "matte" | "layer")

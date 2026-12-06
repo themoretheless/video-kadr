@@ -14410,3 +14410,40 @@ Bézier subcurve. Cyclic extrapolation starts at the first visible cycle.
 Tests compare a curve with both authored keys outside the clip against
 native samples. Chromium checked the two visible boundary values in the
 downloaded ZIP.
+
+## 2026-12-05 — Consolidate Clips
+
+The editor can render a selection of two or more enabled clips on one visible,
+unlocked video track to FFV1/MKV and replace the selection with the uploaded
+result in one Undo step. The server admits only spans it can isolate. It checks
+same-track overlaps, cross-track visual dependencies, linked or detached audio,
+transition endpoints, frame rounding (including at least one exported frame per
+selected clip) and visible content beneath the selection.
+
+The server integration test renders two red clips with a black gap, checks all
+six decoded frames and uploads the downloaded MKV as video. The frontend
+component test exercises replacement and Undo with mocked transport. A live
+Chromium run now covers the same browser path through project creation,
+consolidation-plan admission, native export polling, download, upload and one
+Undo/Redo. Source parity for selections outside the admitted envelope remains
+open.
+
+The Chromium test is registered in `playwright.real.config.ts`. An earlier
+local run registered a user and created a space, then reached its two-minute
+timeout while uploading the input fixture, before invoking consolidation.
+The staged upload was complete. Process sampling showed the server waiting in
+`Command::spawn` while the child remained in macOS `fork`, before `ffprobe`
+started. Captured subprocess deadlines now cover both launch and output, with
+late child cleanup. With that binary, the fixture's native project schema was
+also made complete (`transitions: []` and no non-wire `kind` on video clips).
+The live run then passed in Chromium: one test, 30.1 s with the expanded
+Undo/Redo assertions, through the full consolidation path.
+
+The editor also stops a pending consolidation if an agent acquires the history
+lock. The component test checks that no Undo entry appears and that the same
+selection can be consolidated after the lock is released.
+
+The full Selfie integration test passed with the pinned model and ONNX Runtime
+1.32.0. It exercised native and Concat template imports, replacement source
+binding, and the restored preview in a separate storage instance with inference
+disabled for the fixed-media case.

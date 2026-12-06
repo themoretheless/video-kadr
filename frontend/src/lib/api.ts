@@ -100,10 +100,10 @@ export function edit(payload: unknown): Promise<{ jobId: string }> {
 }
 
 /** Upload local video/audio/image media; the backend probes it before storage. */
-export async function uploadFile(file: File): Promise<MediaInfo> {
+export async function uploadFile(file: File, token?: string): Promise<MediaInfo> {
   const fd = new FormData()
   fd.append('file', file)
-  const res = await safeFetch('/api/upload', { method: 'POST', body: fd })
+  const res = await safeFetch('/api/upload', { method: 'POST', body: fd, ...(token ? { headers: bearerHeaders(token) } : {}) })
   await requireOk(res, `upload -> HTTP ${res.status}`)
   return res.json()
 }
@@ -1057,7 +1057,7 @@ const MAX_POLL_ATTEMPTS = 3600; // 50 minutes max (500ms * 3600)
 const POLL_TIMEOUT_MS = 50 * 60 * 1000; // 50 minutes
 
 /** Resolve a job status, rejecting after timeout or max attempts to prevent hangs. */
-export function pollJob(jobId: string, onTick?: (job: Job) => void): Promise<Job> {
+export function pollJob(jobId: string, onTick?: (job: Job) => void, token?: string): Promise<Job> {
   return new Promise((resolve, reject) => {
     let attempt = 0;
     const startTime = Date.now();
@@ -1069,7 +1069,7 @@ export function pollJob(jobId: string, onTick?: (job: Job) => void): Promise<Job
           return reject(new Error('Job polling timed out'));
         }
         
-        const job = await getJob(jobId);
+        const job = await getJob(jobId, undefined, token);
         attempt++;
         onTick?.(job);
         
@@ -1431,6 +1431,15 @@ export function nestedExportCursorTimecode(
 ): Promise<{ timecode: string }> {
   return requestJson('/api/compositions/nested-export/cursor-timecode', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ timeUs, rate, dropFrame }), signal,
+  })
+}
+
+export function planConcatConsolidation(
+  project: NativeNestedProject, compositionId: string, clipIds: readonly string[], signal?: AbortSignal,
+): Promise<{ project: NativeNestedProject; survivor: string; startUs: number; endUs: number }> {
+  return requestJson('/api/compositions/concat-consolidation-plan', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ project, compositionId, clipIds }), signal,
   })
 }
 

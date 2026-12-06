@@ -24,12 +24,14 @@ import {
   loadCapabilities,
   moveTimelineSegment,
   normalizeCrop,
+  openFromLibrary,
   parseTime,
   presets,
   redo,
   resetHistory,
   sanitizeCurve,
   sanitizeEditState,
+  scheduleProjectSave,
   selectedExportUnavailableReason,
   splitTimelineSegment,
   state,
@@ -688,4 +690,51 @@ describe('Svelte app state timeline parity', () => {
       vi.useRealTimers()
     }
   })
+})
+
+it('restores the saved edit recipe instead of autosaving defaults when a library clip opens', async () => {
+  state.video = null
+  const dispose = initStateEffects()
+  try {
+    await tick()
+    vi.mocked(api.getProjectByVideo).mockResolvedValueOnce({
+      videoId: 'restore-clip',
+      edit: { ...defaultEdit(), speed: 1.5, trimEnd: 10 },
+    } as never)
+    await openFromLibrary({
+      id: 'restore-clip',
+      kind: 'source',
+      mediaType: 'video',
+      url: '/files/sources/restore-clip.mp4',
+      filename: 'restore-clip.mp4',
+      duration: 10,
+      width: 1280,
+      height: 720,
+    } as never)
+    await vi.waitFor(() => expect(state.edit.speed).toBe(1.5))
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(api.saveProject).not.toHaveBeenCalled()
+  } finally {
+    dispose()
+  }
+})
+
+it('flushes the pending autosave for the previous clip before opening another one', async () => {
+  state.edit.speed = 1.2
+  scheduleProjectSave()
+  await openFromLibrary({
+    id: 'next-clip',
+    kind: 'source',
+    mediaType: 'video',
+    url: '/files/sources/next-clip.mp4',
+    filename: 'next-clip.mp4',
+    duration: 10,
+    width: 1280,
+    height: 720,
+  } as never)
+  await vi.waitFor(() =>
+    expect(api.saveProject).toHaveBeenCalledWith(
+      expect.objectContaining({ videoId: 'vid' }),
+    ),
+  )
 })

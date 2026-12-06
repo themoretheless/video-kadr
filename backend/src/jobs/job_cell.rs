@@ -131,9 +131,18 @@ impl JobCell {
         Ok(Some(candidate))
     }
 
+    /// Replace the cached snapshot after a durable transition.
+    ///
+    /// A cancellation is sticky: a stale dispatcher snapshot must never turn a
+    /// cancelled job back into pending work. Replacing a failed job with a
+    /// retried/pending snapshot stays valid, so only `Cancelled` is guarded.
     pub async fn replace(&self, replacement: Job) {
         let status = replacement.status;
-        *self.job.lock().await = replacement;
+        let mut job = self.job.lock().await;
+        if job.status == JobStatus::Cancelled && !status.is_terminal() {
+            return;
+        }
+        *job = replacement;
         self.terminal
             .store(terminal_code(status), Ordering::Release);
         self.cancel_requested
@@ -181,6 +190,8 @@ fn event_terminal_code(event: &JobEvent) -> Option<u8> {
 mod tests {
     use std::sync::Arc;
 
+    use crate::jobs::ErrorKind;
+
     use loom::sync::atomic::{AtomicBool as LoomBool, AtomicU8 as LoomU8};
     use loom::thread;
     use serde_json::json;
@@ -206,6 +217,30 @@ mod tests {
         if cancelled {
             assert!(cell.cancel_requested());
         }
+    }
+
+    #[tokio::test]
+    async fn replace_never_resurrects_a_cancelled_job() {
+        let cell = JobCell::new(Job::pending("job".into()));
+        cell.apply(&JobEvent::Cancelled).await.unwrap();
+        let mut stale = Job::pending("job".into());
+        stale.stage = Some("queued".into());
+        cell.replace(stale).await;
+        assert_eq!(cell.snapshot().await.status, JobStatus::Cancelled);
+        assert!(cell.cancel_requested());
+    }
+
+    #[tokio::test]
+    async fn replace_restores_a_retried_snapshot_after_failure() {
+        let cell = JobCell::new(Job::pending("job".into()));
+        cell.apply(&JobEvent::Failed {
+            kind: ErrorKind::Timeout,
+            message: "deadline".into(),
+        })
+        .await
+        .unwrap();
+        cell.replace(Job::pending("job".into())).await;
+        assert_eq!(cell.snapshot().await.status, JobStatus::Pending);
     }
 
     #[tokio::test]

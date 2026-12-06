@@ -591,6 +591,8 @@ impl SqliteJobStore {
                     .await?;
                 complete_outbox(&mut tx, &snapshot.id, None, now).await?;
                 erase_request_payload(&mut tx, &snapshot.id).await?;
+                // Keep the dedupe pointer for a completed request: repeats
+                // within the TTL reuse the finished result instead of redoing it.
             }
             JobEvent::Failed { kind, message } => {
                 let attempt = latest_attempt_number(&mut tx, &snapshot.id).await?;
@@ -610,6 +612,10 @@ impl SqliteJobStore {
                 complete_outbox(&mut tx, &snapshot.id, Some(message), now).await?;
                 if next_retry_at.is_none() {
                     erase_request_payload(&mut tx, &snapshot.id).await?;
+                    // Terminal failure is final for this request. Drop the short
+                    // dedupe pointer so re-submitting the same work creates a new
+                    // job instead of returning this dead one for the TTL window.
+                    forget_job_dedupe(&mut tx, &snapshot.id).await?;
                 }
             }
             JobEvent::Cancelled => {
@@ -617,12 +623,14 @@ impl SqliteJobStore {
                     .await?;
                 complete_outbox(&mut tx, &snapshot.id, None, now).await?;
                 erase_request_payload(&mut tx, &snapshot.id).await?;
+                forget_job_dedupe(&mut tx, &snapshot.id).await?;
             }
             JobEvent::Discarded { .. } => {
                 finish_latest_attempt(&mut tx, &snapshot.id, "discarded", None, None, None, now)
                     .await?;
                 complete_outbox(&mut tx, &snapshot.id, None, now).await?;
                 erase_request_payload(&mut tx, &snapshot.id).await?;
+                forget_job_dedupe(&mut tx, &snapshot.id).await?;
             }
             JobEvent::Interrupted { reason } => {
                 finish_latest_attempt(
@@ -676,20 +684,25 @@ impl SqliteJobStore {
 
     pub async fn list_failed(&self) -> Result<Vec<FailedJob>> {
         let rows = sqlx::query(
-            "SELECT j.id, a.attempt, a.error_kind, COALESCE(a.error, j.error, 'unknown error') AS reason, \
+            "SELECT j.id, a.attempt, COALESCE(a.error_kind, j.error_kind) AS error_kind, \
+                    COALESCE(a.error, j.error, 'unknown error') AS reason, \
                     a.next_retry_at, a.tool_version \
-             FROM jobs j JOIN job_attempts a ON a.job_id = j.id \
+             FROM jobs j LEFT JOIN job_attempts a ON a.job_id = j.id \
              WHERE j.status IN ('error', 'interrupted') \
-               AND a.status IN ('failed', 'interrupted') \
-               AND a.attempt = (SELECT MAX(a2.attempt) FROM job_attempts a2 WHERE a2.job_id = j.id) \
+               AND (a.attempt IS NULL OR (a.status IN ('failed', 'interrupted') \
+                 AND a.attempt = (SELECT MAX(a2.attempt) FROM job_attempts a2 WHERE a2.job_id = j.id))) \
              ORDER BY a.finished_at DESC, j.id",
         )
         .fetch_all(self.db.pool())
         .await?;
         rows.into_iter()
             .map(|row| {
-                let attempt =
-                    u32::try_from(row.try_get::<i64, _>("attempt")?).context("attempt overflow")?;
+                // Pre-event-log jobs have no attempt rows; expose them with
+                // attempt 0 instead of hiding them from the failed registry.
+                let attempt = u32::try_from(
+                    row.try_get::<Option<i64>, _>("attempt")?.unwrap_or(0),
+                )
+                .context("attempt overflow")?;
                 let kind = row
                     .try_get::<Option<String>, _>("error_kind")?
                     .map(|token| ErrorKind::from_token(&token))
@@ -719,8 +732,23 @@ impl SqliteJobStore {
         )
         .bind(job_id)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| anyhow!("failed job not found"))?;
+        .await?;
+        let Some(row) = row else {
+            // Terminal failures erase their request payload; say why instead of
+            // pretending the failed job does not exist.
+            let terminal: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs WHERE id = ? AND status IN ('error', 'interrupted')",
+            )
+            .bind(job_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if terminal > 0 {
+                anyhow::bail!(
+                    "failed job no longer retains its request payload; submit the work again"
+                );
+            }
+            anyhow::bail!("failed job not found");
+        };
         let attempts =
             u32::try_from(row.try_get::<i64, _>("attempt")?).context("attempt overflow")?;
         let kind = row
@@ -930,6 +958,7 @@ impl SqliteJobStore {
         .execute(&mut *tx)
         .await?;
         erase_request_payload(&mut tx, job_id).await?;
+        forget_job_dedupe(&mut tx, job_id).await?;
         insert_operator_action(&mut tx, job_id, OperatorAction::Discard, actor, reason, now)
             .await?;
         tx.commit().await?;
@@ -1215,6 +1244,14 @@ async fn complete_outbox(
     Ok(())
 }
 
+async fn forget_job_dedupe(tx: &mut Transaction<'_, Sqlite>, job_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM job_dedupe WHERE job_id = ?")
+        .bind(job_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn erase_request_payload(tx: &mut Transaction<'_, Sqlite>, job_id: &str) -> Result<()> {
     // Keep the timestamp/kind/hash row for rate accounting while removing URL
     // credentials and other execution inputs that terminal work no longer needs.
@@ -1350,6 +1387,25 @@ mod tests {
         let history = store.event_history("legacy").await.unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(replay("legacy", &history).unwrap(), legacy);
+    }
+
+    #[tokio::test]
+    async fn failed_registry_lists_legacy_jobs_without_attempt_rows() {
+        let (store, db, _dir) = store().await;
+        let mut legacy = Job::pending("legacy-failed".into());
+        legacy.status = JobStatus::Error;
+        legacy.error = Some("legacy failure".into());
+        legacy.error_kind = Some("timeout".into());
+        db.persist_job(&legacy).await.unwrap();
+        store.migrate().await.unwrap();
+        let failed = store.list_failed().await.unwrap();
+        let entry = failed
+            .iter()
+            .find(|entry| entry.job_id == "legacy-failed")
+            .expect("legacy failed job must stay visible");
+        assert_eq!(entry.attempt, 0);
+        assert_eq!(entry.error_kind, ErrorKind::Timeout);
+        assert!(entry.reason.contains("legacy failure"));
     }
 
     #[tokio::test]
@@ -1672,12 +1728,114 @@ mod tests {
         assert_eq!(discarded.status, JobStatus::Cancelled);
         assert_eq!(store.operator_action_count("job").await.unwrap(), 2);
         assert!(store.list_failed().await.unwrap().is_empty());
+        let submitted = store
+            .enqueue(
+                "replacement".into(),
+                JobKind::Edit,
+                &json!({}),
+                "dedupe",
+                QueueLimits::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(submitted, EnqueueOutcome::Created(_)));
         assert_eq!(
             replay("job", &store.event_history("job").await.unwrap())
                 .unwrap()
                 .status,
             JobStatus::Cancelled
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_forgets_the_dedupe_pointer() {
+        let (store, _db, _dir) = store().await;
+        let first = store
+            .enqueue(
+                "job".into(),
+                JobKind::Edit,
+                &json!({}),
+                "dedupe-terminal",
+                QueueLimits::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(first, EnqueueOutcome::Created(_)));
+        let envelope = store.claim("job", 60).await.unwrap().unwrap();
+        let mut job = Job::pending("job".into());
+        let started = JobEvent::Started {
+            stage: "processing".into(),
+            attempt: envelope.attempt,
+        };
+        apply(&mut job, &started).unwrap();
+        store
+            .record_transition(&job, &started, "start", None)
+            .await
+            .unwrap();
+        let failed = JobEvent::Failed {
+            kind: ErrorKind::Validation,
+            message: "bad request".into(),
+        };
+        apply(&mut job, &failed).unwrap();
+        store
+            .record_transition(&job, &failed, "fail", None)
+            .await
+            .unwrap();
+        let again = store
+            .enqueue(
+                "job-2".into(),
+                JobKind::Edit,
+                &json!({}),
+                "dedupe-terminal",
+                QueueLimits::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(again, EnqueueOutcome::Created(_)),
+            "a terminal failed job must not pin its dedupe key"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_after_terminal_failure_explains_the_missing_payload() {
+        let (store, _db, _dir) = store().await;
+        store
+            .enqueue(
+                "job".into(),
+                JobKind::Edit,
+                &json!({}),
+                "dedupe-payload",
+                QueueLimits::default(),
+            )
+            .await
+            .unwrap();
+        let envelope = store.claim("job", 60).await.unwrap().unwrap();
+        let mut job = Job::pending("job".into());
+        let started = JobEvent::Started {
+            stage: "processing".into(),
+            attempt: envelope.attempt,
+        };
+        apply(&mut job, &started).unwrap();
+        store
+            .record_transition(&job, &started, "start", None)
+            .await
+            .unwrap();
+        let failed = JobEvent::Failed {
+            kind: ErrorKind::Validation,
+            message: "bad request".into(),
+        };
+        apply(&mut job, &failed).unwrap();
+        store
+            .record_transition(&job, &failed, "fail", None)
+            .await
+            .unwrap();
+        let error = store
+            .retry_failed("job", "test-operator")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("request payload"), "{error}");
     }
 
     #[tokio::test]

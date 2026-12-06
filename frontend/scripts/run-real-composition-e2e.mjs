@@ -220,11 +220,25 @@ try {
       RUST_LOG: 'warn',
     },
   })
-  await waitForUrl(`${backendUrl}/api/health`, backend, 'Rust backend')
+  await waitForUrl(
+    `${backendUrl}/api/health`, backend, 'Rust backend',
+    Number(process.env.REAL_COMPOSITION_STARTUP_TIMEOUT_MS ?? 30_000),
+  )
 
+  const spec = process.env.REAL_COMPOSITION_SPEC ?? 'real-composition.spec.ts'
+  const viteBinary = join(frontendRoot, 'node_modules', '.bin', 'vite')
+  const serveArgs = []
+  if (spec === 'real-composition.spec.ts') {
+    // This scenario opens the shipped app. Other specs load Vite-served test fixtures.
+    const outDir = join(temporaryRoot, 'frontend')
+    await spawnBounded(viteBinary, ['build', '--outDir', outDir], {
+      cwd: frontendRoot, env: process.env,
+    }, Number(process.env.REAL_COMPOSITION_FRONTEND_BUILD_TIMEOUT_MS ?? 1_200_000))
+    serveArgs.push('preview', '--outDir', outDir)
+  }
   const vite = spawnServer(
-    join(frontendRoot, 'node_modules', '.bin', 'vite'),
-    ['--config', 'vite.real.config.ts', '--configLoader', 'runner', '--host', '127.0.0.1', '--port', String(frontendPort), '--strictPort'],
+    viteBinary,
+    [...serveArgs, '--config', 'vite.real.config.ts', '--configLoader', 'runner', '--host', '127.0.0.1', '--port', String(frontendPort), '--strictPort'],
     {
       cwd: frontendRoot,
       env: { ...process.env, REAL_COMPOSITION_BACKEND_URL: backendUrl },
@@ -234,7 +248,7 @@ try {
 
   await spawnBounded(
     join(frontendRoot, 'node_modules', '.bin', 'playwright'),
-    ['test', process.env.REAL_COMPOSITION_SPEC ?? 'real-composition.spec.ts', '--config', 'playwright.real.config.ts', '--project', 'chromium-real'],
+    ['test', spec, '--config', 'playwright.real.config.ts', '--project', 'chromium-real'],
     {
       cwd: frontendRoot,
       env: {
@@ -249,10 +263,12 @@ try {
   ).then((output) => process.stdout.write(output))
 } catch (error) {
   runFailure = error
-  throw error
-} finally {
-  try { await cleanup() } catch (cleanupError) {
-    if (runFailure) throw new AggregateError([runFailure, cleanupError], 'Real composition E2E run and cleanup failed')
-    throw cleanupError
-  }
 }
+
+try {
+  await cleanup()
+} catch (cleanupError) {
+  if (runFailure) throw new AggregateError([runFailure, cleanupError], 'Real composition E2E run and cleanup failed')
+  throw cleanupError
+}
+if (runFailure) throw runFailure

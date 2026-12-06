@@ -514,10 +514,10 @@ it('reopens a job and downloads the persisted caption artifact without the origi
   }
 })
 
-it('retries a failed export by its existing job ID without submitting the edited range', async () => {
+it('resumes an interrupted export by its existing job ID without submitting the edited range', async () => {
   const id = '12345678-1234-1234-1234-123456789abc'
   vi.mocked(getJob)
-    .mockResolvedValueOnce({ id, status: 'error', errorKind: 'timeout', error: 'Timed out' })
+    .mockResolvedValueOnce({ id, status: 'interrupted', errorKind: 'interrupted', error: 'Export interrupted' })
     .mockResolvedValueOnce({ id, status: 'done', result: {
       id, filename: `${id}.mkv`, captionSidecar: { extension: 'vtt', bytesBase64: btoa('WEBVTT\n') },
     } })

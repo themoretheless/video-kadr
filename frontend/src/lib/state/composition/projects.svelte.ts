@@ -1,4 +1,4 @@
-import { nestedComposition, closeNestedComposition, resetNestedHistory, nestedHistory } from '../nestedComposition.svelte.js'
+import { nestedComposition, closeNestedComposition, resetNestedHistory, nestedAgentGeneration, nestedHistory } from '../nestedComposition.svelte.js'
 import * as api from '../../api.js'
 import {
   authState
@@ -80,14 +80,30 @@ export async function saveCompositionProject(): Promise<void> {
     const token = authState.token
     if (!token) throw new Error('Войдите, чтобы сохранить проект')
     if (nestedComposition.document) {
+      const context = nestedAgentGeneration()
+      const name = nestedComposition.name
+      const sent = nestedComposition.document
+      const sentJson = JSON.stringify(sent)
       const saved = nestedComposition.projectId
-        ? await api.updateNestedCompositionProject(nestedComposition.projectId, { document: nestedComposition.document, name: nestedComposition.name, baseRevision: nestedComposition.revision ?? undefined }, token)
-        : await api.createNestedCompositionProject({document:nestedComposition.document,name:nestedComposition.name,spaceId:spacesState.selectedId||undefined},token)
+        ? await api.updateNestedCompositionProject(nestedComposition.projectId, { document: sent, name, baseRevision: nestedComposition.revision ?? undefined }, token)
+        : await api.createNestedCompositionProject({document:sent,name,spaceId:spacesState.selectedId||undefined},token)
+      if (authState.token !== token || nestedAgentGeneration() !== context) return
+      const renamed = nestedComposition.name !== name
       nestedComposition.projectId=saved.id
       nestedComposition.revision = saved.revision
-      nestedComposition.name = saved.name
-      nestedComposition.document = saved.document
+      if (!renamed) nestedComposition.name = saved.name
       compositionState.projects = [saved as unknown as api.CompositionProjectDto, ...compositionState.projects.filter((item) => item.id !== saved.id)]
+      // An agent/direct edit may commit while the request is in flight. Never
+      // replace it with the server echo: adopt the new revision and keep the
+      // local document so the next save sends it.
+      if (
+        renamed || nestedComposition.document !== sent ||
+        JSON.stringify(nestedComposition.document) !== sentJson
+      ) {
+        compositionState.save.error = 'Пока проект сохранялся, появились новые правки; они остались локально. Сохраните ещё раз.'
+        return
+      }
+      nestedComposition.document = saved.document
       return
     }
     const body = {

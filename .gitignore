@@ -12,6 +12,7 @@
 /frontend/storybook-static/
 /frontend/debug-storybook.log
 /frontend/playwright-report/
+/frontend/.playwright-browsers/
 /frontend/test-results/
 
 # Downloaded + rendered media

@@ -1100,7 +1100,7 @@ impl VideoRequest {
             if matches!(self.preset, ExportPreset::Gif) {
                 RasterVideoSpec { frames: 1, ..spec }.validate()?;
             } else {
-                spec.validate()?;
+                self.validate_video_spec(spec)?;
             }
         } else {
             ensure!(rate.num > 0 && rate.den > 0, "invalid source frame rate");
@@ -1127,7 +1127,7 @@ impl VideoRequest {
             let (frames, aligned) = range.video_span(output_rate)?;
             spec.frames = frames;
             spec.frame_rate = output_rate;
-            spec.validate()?;
+            self.validate_video_spec(spec)?;
             self.validate_av_staging(spec)?;
             return Ok((spec, aligned));
         }
@@ -1151,12 +1151,21 @@ impl VideoRequest {
                 crate::domain::filmcraft_export_clock::span(start, end, output_rate)?;
             spec.frames = frames;
             spec.frame_rate = output_rate;
-            spec.validate()?;
+            self.validate_video_spec(spec)?;
             self.validate_av_staging(spec)?;
             return Ok((spec, aligned));
         }
         self.validate_av_staging(spec)?;
         Ok((spec, start))
+    }
+    /// Native-intra encoders stream frames and never materialize the whole raw
+    /// sequence, so the raw staging budget must not reject them.
+    fn validate_video_spec(&self, spec: RasterVideoSpec) -> Result<()> {
+        if self.preset.native_intra() {
+            spec.validate_surface()
+        } else {
+            spec.validate()
+        }
     }
     fn validate_av_staging(&self, spec: RasterVideoSpec) -> Result<()> {
         if matches!(self.preset,ExportPreset::Hevc) {self.encoding(spec)?;}
@@ -1191,7 +1200,11 @@ impl VideoRequest {
                 .audio_frames_at_rate(self.audio_sample_rate()?)?
                 .checked_mul(frame_bytes)
                 .context("audio staging size overflow")?;
-            let video = spec.width as u64 * spec.height as u64 * 4 * spec.frames;
+            let video = if self.preset.native_intra() {
+                0
+            } else {
+                spec.raw_bytes()?
+            };
             ensure!(
                 audio
                     .checked_add(video)
@@ -1632,4 +1645,29 @@ pub async fn encode_video(
     ))
     .await
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_intra_with_audio_charges_only_audio_staging() {
+        let fixture = std::fs::File::open("tests/fixtures/filmcraft-source-masks.json").unwrap();
+        let fixture: Value = serde_json::from_reader(std::io::BufReader::new(fixture)).unwrap();
+        let request: VideoRequest = serde_json::from_value(serde_json::json!({
+            "document": fixture["cases"][0]["document"], "sequenceId": "6", "withAudio": true, "preset": "prores_proxy"
+        }))
+        .unwrap();
+        let spec = RasterVideoSpec {
+            width: 1920,
+            height: 1080,
+            frames: 1_500,
+            frame_rate: FrameRateRatio { numerator: 25, denominator: 1 },
+            staging_bytes: 8 * 1024 * 1024 * 1024,
+        };
+        assert!(spec.raw_bytes().unwrap() > spec.staging_bytes);
+        request.validate_av_staging(spec).unwrap();
+        assert!(request.validate_av_staging(RasterVideoSpec { staging_bytes: 1, ..spec }).is_err());
+    }
 }

@@ -78,6 +78,10 @@ jobs:
         run: npm run test:stories
 
   real-composition-e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        spec: [real-composition.spec.ts, real-concat-consolidation.spec.ts]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -101,4 +105,6 @@ jobs:
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
       - name: Real UI to backend composition acceptance
+        env:
+          REAL_COMPOSITION_SPEC: ${{ matrix.spec }}
         run: npm run test:e2e:real

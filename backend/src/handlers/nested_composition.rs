@@ -8,6 +8,56 @@ static NESTED_SLOTS: Semaphore = Semaphore::const_new(2);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConsolidationRequest {
+    project: NestedCompositionProject,
+    composition_id: String,
+    clip_ids: Vec<crate::domain::composition::CompositionClipId>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsolidationResponse {
+    project: NestedCompositionProject,
+    survivor: crate::domain::composition::CompositionClipId,
+    start_us: u64,
+    end_us: u64,
+}
+
+pub async fn consolidation_plan(
+    ApiJson(request): ApiJson<ConsolidationRequest>,
+) -> AppResult<Json<ConsolidationResponse>> {
+    let permit = NESTED_SLOTS.acquire().await
+        .map_err(|error| AppError::bad_request(error.to_string()))?;
+    let response = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        prepare_consolidation(request)
+    })
+        .await.map_err(|error| AppError::internal("consolidation plan", error))??;
+    Ok(Json(response))
+}
+
+fn prepare_consolidation(mut request: ConsolidationRequest) -> AppResult<ConsolidationResponse> {
+    let node = request.project.compositions.get_mut(&request.composition_id)
+        .ok_or_else(|| AppError::bad_request("Композиция не найдена"))?;
+    let plan = crate::domain::concat_consolidation::plan(&node.content, &request.clip_ids)
+        .map_err(|error| AppError::bad_request(error.to_string()))?;
+    node.content = plan.render;
+    node.instances.clear();
+    node.duration_us = Some(plan.end_tick);
+    request.project.root = request.composition_id.clone();
+    request.project.compositions.retain(|id, _| id == &request.composition_id);
+    request.project.timeline_order.clear();
+    request.project.durations_us().map_err(|error| AppError::bad_request(error.to_string()))?;
+    Ok(ConsolidationResponse {
+        project: request.project,
+        survivor: plan.survivor,
+        start_us: plan.start_tick,
+        end_us: plan.end_tick,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NestedFrameRequest {
     pub project: NestedCompositionProject,
     pub time_us: u64,

@@ -4,7 +4,10 @@ services:
     environment:
       STORAGE_DIR: /data
       # Internal docker network only; the public surface is the frontend nginx proxy.
+      # The default `local` isolation tier only accepts a loopback bind, so the
+      # container explicitly opts into the LAN tier (no multi-tenant isolation).
       BIND_ADDR: 0.0.0.0
+      ISOLATION_TIER: lan
     volumes:
       - storage:/data
     healthcheck:

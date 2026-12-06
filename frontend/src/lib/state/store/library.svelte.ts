@@ -1,3 +1,4 @@
+import { tick } from 'svelte'
 import * as api from '../../api.js'
 import {
   fetchLibrary,
@@ -21,7 +22,10 @@ import {
 import {
   state,
   restoreProject,
-  markRestoringProject
+  markRestoringProject,
+  projectSaveTimer,
+  clearProjectSaveTimer,
+  persistProject
 } from './core.svelte.js'
 import type {
   MediaEntry,
@@ -79,8 +83,14 @@ export async function loadCapabilities(): Promise<void> {
 }
 
 
-export function openFromLibrary(entry: MediaEntry): void {
+export async function openFromLibrary(entry: MediaEntry): Promise<void> {
   if (entry.kind !== 'source' || (entry.mediaType && entry.mediaType !== 'video')) return
+  // Flush a pending debounced autosave for the clip we are leaving; otherwise
+  // opening another clip within the debounce window drops the last edit.
+  if (projectSaveTimer) {
+    clearProjectSaveTimer()
+    void persistProject()
+  }
   markRestoringProject(entry.id)
   const v: VideoInfo = {
     id: entry.id,
@@ -101,8 +111,11 @@ export function openFromLibrary(entry: MediaEntry): void {
   edit.scale = { w: v.width, h: -2 }
   state.edit = edit
   resetHistory()
-  // Restore any saved edit for this clip (overrides the defaults above).
-  void restoreProject(v.id)
+  // Let the deep edit effect record this loader-owned assignment first. Otherwise
+  // restoreProject snapshots editRevision before the bump, treats it as a user
+  // edit and autosaves the defaults over the saved recipe.
+  await tick()
+  if (state.video?.id === v.id) void restoreProject(v.id)
   toast('info', v.title ? `Открыто: ${v.title}` : 'Клип открыт')
 }
 

@@ -1,4 +1,9 @@
 import { expect, it } from 'vitest'
+import {
+  compositionState, deleteCompositionAutomationKeyframes, moveCompositionAutomationKeyframes,
+  resetCompositionForTests, scaleCompositionKeyframeSelection, undoComposition,
+} from '../state/composition.svelte'
+import { addClip, addTrack, createComposition } from './commands'
 import { moveSelectedKeyframeTracks, scaleSelectedKeyframeTracks, type SelectedKeyframeTrack } from './keyframeSelection'
 
 const group = (id: string, durationTicks: number, ticks: number[], selectedTicks: number[]): SelectedKeyframeTrack => ({ id, durationTicks, selectedTicks, value: { mode: 'keyframes', track: { timeBase: 1_000_000, interpolation: 'linear', keyframes: ticks.map((tick, value) => ({ tick, value })) } } })
@@ -19,9 +24,7 @@ it('clamps the whole group at the tightest layer wall and refuses stale selectio
   expect(() => moveSelectedKeyframeTracks([group('missing', 1_000_000, [0], [1])], 0, grid)).toThrow('no longer')
 })
 
-it('commits a selected-key move or delete once and restores collisions with one Undo', async () => {
-  const { compositionState, resetCompositionForTests, moveCompositionAutomationKeyframes, scaleCompositionKeyframeSelection, deleteCompositionAutomationKeyframes, undoComposition } = await import('../state/composition.svelte')
-  const { createComposition, addTrack, addClip } = await import('./commands')
+it('commits a selected-key move or delete once and restores collisions with one Undo', () => {
   resetCompositionForTests()
   try {
     let document = addTrack(createComposition({ width: 1280, height: 720, fps: 30, backgroundColor: '#000000' }), { id: 'text', kind: 'text', name: 'Text', locked: false, hidden: false, clips: [] })

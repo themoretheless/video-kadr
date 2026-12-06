@@ -72,12 +72,13 @@ pub(crate) async fn capture_output_cancellable(
     cancel: &CancellationToken,
 ) -> Result<Output> {
     anyhow::ensure!(!cancel.is_cancelled(), "external command cancelled");
+    let deadline = Instant::now() + limit;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let prepared = runtime.prepare(command, policy)?;
     let output_budget = prepared.output_budget();
-    let mut child = prepared
-        .spawn()
-        .context("failed to spawn external command")?;
+    // Unix spawn can wait for the child to reach exec. Keep that wait off the
+    // async worker and include it in the same budget as reading the output.
+    let mut child = spawn_captured_child(move || prepared.spawn(), deadline, cancel).await?;
     let child_id = child.id();
     let mut stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
@@ -88,7 +89,7 @@ pub(crate) async fn capture_output_cancellable(
             terminate_child_tree(&mut child, child_id).await;
             anyhow::bail!("external command cancelled");
         }
-        captured = timeout(limit, async {
+        captured = tokio::time::timeout_at(deadline, async {
         let (stdout, stderr, status) = tokio::try_join!(
             drain_bounded(&mut stdout, output_budget.capture_bytes),
             drain_bounded(&mut stderr, output_budget.capture_bytes),
@@ -116,6 +117,32 @@ pub(crate) async fn capture_output_cancellable(
         Err(_) => {
             terminate_child_tree(&mut child, child_id).await;
             Err(ProcessTimeout.into())
+        }
+    }
+}
+
+async fn spawn_captured_child(
+    spawn: impl FnOnce() -> std::io::Result<tokio::process::Child> + Send + 'static,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<tokio::process::Child> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let spawn = tokio::task::spawn_blocking(spawn);
+    tokio::spawn(async move {
+        let result = spawn
+            .await
+            .context("external command spawn task failed")
+            .and_then(|result| result.context("failed to spawn external command"));
+        if let Err(Ok(mut child)) = sender.send(result) {
+            let child_id = child.id();
+            terminate_child_tree(&mut child, child_id).await;
+        }
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("external command cancelled"),
+        result = tokio::time::timeout_at(deadline, receiver) => {
+            result.map_err(|_| ProcessTimeout)?.context("external command spawn result lost")?
         }
     }
 }
@@ -556,6 +583,22 @@ mod tests {
         assert!(format!("{error:#}").contains("timed out"));
         assert!(is_process_timeout(&error));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn capture_deadline_includes_blocked_spawn() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let result = spawn_captured_child(
+            move || {
+                let _ = blocked.recv_timeout(Duration::from_secs(2));
+                Err(std::io::Error::other("spawn unblocked"))
+            },
+            Instant::now() + Duration::from_millis(25),
+            &CancellationToken::new(),
+        )
+        .await;
+        drop(release);
+        assert!(is_process_timeout(&result.unwrap_err()));
     }
 
     #[cfg(unix)]

@@ -506,6 +506,12 @@ pub fn build_router_with_mcp(
             ),
         )
         .route(
+            "/compositions/concat-consolidation-plan",
+            post(handlers::nested_composition::consolidation_plan).layer(DefaultBodyLimit::max(
+                db::MAX_EXTENDED_COMPOSITION_PROJECT_DOCUMENT_BYTES + 64 * 1024,
+            )),
+        )
+        .route(
             "/compositions/nested-export",
             post(handlers::nested_export::nested_export_handler).layer(DefaultBodyLimit::max(
                 db::MAX_EXTENDED_COMPOSITION_PROJECT_DOCUMENT_BYTES + 64 * 1024,

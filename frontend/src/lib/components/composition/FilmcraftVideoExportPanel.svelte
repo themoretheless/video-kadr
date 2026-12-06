@@ -196,7 +196,9 @@
     const result = job?.result
     return result && typeof result === 'object' && 'container' in result && (result.container === 'mp4' || result.container === 'mov' || result.container === 'mxf' || result.container === 'zip' || result.container === 'gif' || result.container === 'wav' || result.container === 'aiff') ? result.container : 'mkv'
   })
-  const canRetry = $derived(!!job && ['error', 'interrupted'].includes(job.status) && ['timeout', 'tool_unavailable', 'process_exit', 'storage', 'interrupted'].includes(job.errorKind ?? ''))
+  // A terminal error exhausted the retry policy and dropped its request
+  // payload; only an interrupted job can be resumed from here.
+  const canRetry = $derived(!!job && job.status === 'interrupted' && job.errorKind === 'interrupted')
   $effect(() => { frames = initialFrames; startFrames = '0' })
   $effect(() => {
     const session: Session = { token, controller: new AbortController(), poll: 0, history: 0, submit: 0 }

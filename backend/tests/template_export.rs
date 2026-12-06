@@ -962,3 +962,111 @@ async fn concat_template_preserves_exact_still_split_boundaries() {
     assert_eq!(reopened.status, "converted", "{:?}", reopened.diagnostics);
     assert_eq!(serde_json::to_value(reopened.project.unwrap()).unwrap(), document);
 }
+
+#[tokio::test]
+async fn concat_consolidation_plan_isolates_selected_video_and_preserves_gap() {
+    use video_kadr_backend::domain::concat_project_import::import;
+
+    let input = serde_json::from_value(json!({
+        "schemaVersion": 1, "preserveMediaIds": true,
+        "document": {"version": 1, "media": [{"id":"source","kind":"video"}],
+            "timelines": [{"id":"main","video":{"width":16,"height":8,"rateNum":25,"rateDen":1},
+                "tracks":[{"id":"v"}],"clips":[
+                    {"id":"first","kind":"video","trackId":"v","mediaId":"source","start":0.04,"duration":0.08},
+                    {"id":"last","kind":"video","trackId":"v","mediaId":"source","start":0.20,"duration":0.08},
+                    {"id":"unselected","kind":"video","trackId":"v","mediaId":"source","start":0.40,"duration":0.08}
+                ]}]},
+        "mediaBindings":{"source":{"id":"source","kind":"video","durationTicks":1000000,"width":16,"height":8,"hasAudio":false}}
+    })).unwrap();
+    let report = import(input).unwrap();
+    assert_eq!(report.status, "converted", "{:?}", report.diagnostics);
+    let project = report.project.unwrap();
+    let (mut state, _dir) = support::make_state(true, false).await;
+    let tools = std::sync::Arc::make_mut(&mut state.tools);
+    tools.ffmpeg_encoders.extend(["ffv1".into(), "pcm_f32le".into()]);
+    tools.ffmpeg_muxers.push("matroska".into());
+    let owner = state.db.register_auth_user("consolidate-owner", "consolidation test password")
+        .await.unwrap().unwrap();
+    let path = state.sources_dir().join("consolidation-fixture.mkv");
+    let encoded = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=red:s=16x8:r=25:d=1", "-c:v", "ffv1"])
+        .arg(&path).output().unwrap();
+    assert!(encoded.status.success(), "{}", String::from_utf8_lossy(&encoded.stderr));
+    assert!(state.library.add(MediaEntry::from_result("source", &json!({
+        "id":"source", "filename":"consolidation-fixture.mkv",
+        "url":"/files/sources/consolidation-fixture.mkv", "mediaType":"video"
+    }))).await);
+    let app = support::router(state.clone());
+    for (selection, expected) in [
+        (json!(["last", "first"]), StatusCode::OK),
+        (json!(["unselected", "first"]), StatusCode::BAD_REQUEST),
+        (json!(["first", "first"]), StatusCode::BAD_REQUEST),
+    ] {
+        let response = app.clone().oneshot(Request::post("/api/compositions/concat-consolidation-plan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"project":project,"compositionId":project.root,"clipIds":selection}).to_string()))
+            .unwrap()).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+        if status == StatusCode::OK {
+            let plan: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(plan["survivor"], "first");
+            assert_eq!(plan["startUs"], 40_000);
+            assert_eq!(plan["endUs"], 280_000);
+            let clips = plan["project"]["compositions"][&project.root]["content"]["tracks"][0]["clips"].as_array().unwrap();
+            assert_eq!(clips.iter().map(|clip| clip["id"].as_str().unwrap()).collect::<Vec<_>>(), ["first", "last"]);
+            assert_eq!(clips[1]["placement"]["timelineStartTick"], 200_000);
+            let response = app.clone().oneshot(Request::post("/api/compositions/nested-export")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", owner.token))
+                .body(Body::from(json!({
+                    "schemaVersion":1, "mode":"video_audio", "project":plan["project"],
+                    "compositionId":project.root, "startUs":plan["startUs"], "endUs":plan["endUs"],
+                }).to_string())).unwrap()).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED, "{}", String::from_utf8_lossy(&body));
+            let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let id = reply["jobId"].as_str().unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let result = loop {
+                let job = state.get_job(id).await.unwrap().unwrap();
+                if job.status.is_terminal() {
+                    assert_eq!(job.status, video_kadr_backend::model::JobStatus::Done, "{job:?}");
+                    break job.result.unwrap();
+                }
+                assert!(tokio::time::Instant::now() < deadline, "consolidation export timed out");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            let decoded = std::process::Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(state.outputs_dir().join(result["filename"].as_str().unwrap()))
+                .args(["-map","0:v:0","-pix_fmt","rgba","-f","rawvideo","pipe:1"]).output().unwrap();
+            assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+            assert_eq!(decoded.stdout.len(), 6 * 16 * 8 * 4);
+            let red: Vec<_> = decoded.stdout.chunks_exact(16 * 8 * 4).map(|frame| frame[0] > 100).collect();
+            assert_eq!(red, [true, true, false, false, true, true]);
+            let download = app.clone().oneshot(Request::get(format!("/files/outputs/{}", result["filename"].as_str().unwrap()))
+                .header(header::AUTHORIZATION, format!("Bearer {}", owner.token))
+                .body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(download.status(), StatusCode::OK);
+            let movie = to_bytes(download.into_body(), 1 << 20).await.unwrap();
+            let mut part = b"--consolidation\r\nContent-Disposition: form-data; name=\"file\"; filename=\"consolidated.mkv\"\r\nContent-Type: video/x-matroska\r\n\r\n".to_vec();
+            part.extend_from_slice(&movie);
+            part.extend_from_slice(b"\r\n--consolidation--\r\n");
+            let upload = app.clone().oneshot(Request::post("/api/upload")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=consolidation")
+                .header(header::AUTHORIZATION, format!("Bearer {}", owner.token))
+                .body(Body::from(part)).unwrap()).await.unwrap();
+            let status = upload.status();
+            let uploaded = to_bytes(upload.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&uploaded));
+            let source: serde_json::Value = serde_json::from_slice(&uploaded).unwrap();
+            assert_eq!(source["mediaType"], "video");
+            assert_eq!(source["width"], 16);
+            assert_eq!(source["height"], 8);
+            assert!(source["duration"].as_f64().unwrap() >= 0.24);
+        }
+    }
+}

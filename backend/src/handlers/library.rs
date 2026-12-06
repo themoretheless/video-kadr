@@ -66,7 +66,19 @@ pub async fn source_file_handler(
     {
         return Err(AppError::not_found("Медиафайл не найден"));
     }
-    let source_path = if let Some(entry) = state.library.get_by_filename(&filename).await {
+    // Only fall back to the case-insensitive scan when the exact lookup
+    // missed; evaluating both eagerly doubled the per-request library scan on
+    // the hot /files/sources path.
+    let entry = match state.library.get_by_filename(&filename).await {
+        Some(entry) => Some(entry),
+        None => {
+            state
+                .library
+                .get_by_filename_case_insensitive(&filename)
+                .await
+        }
+    };
+    let source_path = if let Some(entry) = entry {
         authorize_source_access(&state, &entry.id, request.headers()).await?;
         let current = state.library.get(&entry.id).await.unwrap_or(entry);
         state

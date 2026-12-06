@@ -417,6 +417,71 @@ export async function rippleNestedComposition(id:string,request:{clipIds:readonl
  },true,undefined,undefined,0,undefined,guard)
 }
 
+/** Bake the isolated selection, then apply one local history entry. */
+export async function consolidateNestedClips(token: string, id: string, ids: readonly string[], guard: () => void): Promise<string | null> {
+  const currentGeneration = generation
+  const currentDocument = nestedComposition.document
+  let survivor: string | null = null
+  let plannedSurvivor: string | null = null
+  let uploadedId: string | undefined
+  const check = () => {
+    assertHistoryUnlocked()
+    if (generation !== currentGeneration || nestedComposition.document !== currentDocument) throw new Error('Проект изменился во время рендера')
+    guard()
+  }
+  await editNestedDocument(async document => {
+    const api = await import('$lib/api')
+    const { removeNativeClips } = await import('$lib/composition/nativeClipDelete')
+    const { insertNativeMedia } = await import('$lib/composition/nativeClipInsert')
+    check()
+    const plan = await api.planConcatConsolidation(document, id, ids)
+    const lane = plan.project.compositions[id]?.content.tracks[0]
+    if (lane?.kind !== 'video' || !ids.includes(plan.survivor)) throw new Error('Неверный план объединения')
+    plannedSurvivor = plan.survivor
+    const removed = removeNativeClips(document, id, ids)
+    check()
+    const { jobId } = await api.exportNestedVideo(plan.project, id, plan.startUs, plan.endUs, {}, token, undefined, 'video_audio')
+    const job = await api.pollJob(jobId, check, token).catch(async error => {
+      await api.cancelJob(jobId, token)
+      throw error
+    })
+    const output = job.result
+    if (!output || typeof output !== 'object' || !('id' in output) || typeof output.id !== 'string') {
+      throw new Error('Сервер не вернул файл объединённых клипов')
+    }
+    const blob = await api.downloadFilmcraftVideo(token, output.id)
+    check()
+    const media = await api.uploadFile(new File([blob], 'consolidated.mkv', { type: 'video/x-matroska' }), token)
+    uploadedId = media.id
+    check()
+    const canvas = plan.project.compositions[id]!.content.canvas
+    if (media.mediaType !== 'video' || media.width !== canvas.width || media.height !== canvas.height) {
+      throw new Error('Готовый файл не соответствует холсту')
+    }
+    const span = plan.endUs - plan.startUs
+    const durationTicks = Math.round(media.duration * 1e6)
+    const rate = canvas.fpsRate ?? { numerator: canvas.fpsMilli, denominator: 1000 }
+    const frameTicks = Math.max(1, Math.ceil((1_000_000 * rate.denominator) / Math.max(1, rate.numerator)))
+    if (!Number.isFinite(media.duration) || durationTicks <= 0 || durationTicks + frameTicks < span) {
+      throw new Error('Готовый файл короче выбранного диапазона')
+    }
+    const changed = insertNativeMedia(removed, id, {
+      id: media.id, kind: 'video', durationTicks,
+      width: media.width, height: media.height, hasAudio: Boolean(media.acodec),
+    }, { trackId: lane.id, clipId: plan.survivor, startUs: plan.startUs, sourceInUs: 0,
+      // Probe durations are rational-clock derived; never request more source
+      // than the baked file contains (a sub-frame rounding would reject it).
+      durationUs: Math.min(span, durationTicks), videoAudio: Boolean(media.acodec), concatFit: true })
+    await api.evaluateNestedFrame(changed, 0)
+    return changed
+  }, true, undefined, undefined, 0, () => { survivor = plannedSurvivor }, check)
+  if (uploadedId && !survivor) {
+    const api = await import('$lib/api')
+    await api.deleteLibraryItem(uploadedId, token).catch(() => {})
+  }
+  return survivor
+}
+
 export async function removeNestedClips(id: string, ids: readonly string[]): Promise<void> {
   let affected: readonly string[] = []
   await editNestedDocument(async document => {

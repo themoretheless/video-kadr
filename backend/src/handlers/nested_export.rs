@@ -377,7 +377,21 @@ impl NestedExportRequest {
             frames: frames as u64,
             staging_bytes: STAGING_BYTES,
         };
-        if self.mode.has_video() { spec.validate()?; }
+        if self.mode.has_video() {
+            // Fail with an actionable limit before a job is queued instead of
+            // surfacing the internal staging-budget error after setup.
+            let bytes_per_frame = u64::from(canvas.width) * u64::from(canvas.height) * 4;
+            let max_frames = STAGING_BYTES / bytes_per_frame.max(1);
+            let fps = f64::from(rate.numerator) / f64::from(rate.denominator);
+            let max_seconds = max_frames as f64 / fps;
+            anyhow::ensure!(
+                u64::try_from(frames).ok().is_some_and(|frames| frames <= max_frames),
+                "Экспорт не помещается в лимит: для холста {}×{} доступно ≈{max_seconds:.1} с при {fps:.3} fps. Уменьшите диапазон или разрешение.",
+                canvas.width,
+                canvas.height,
+            );
+            spec.validate()?;
+        }
         if self.mode.has_audio() {
             let layers = crate::domain::nested_audio::plan_audio_tracks(
                 &self.project,
@@ -784,6 +798,14 @@ pub(super) fn spawn_nested_export_job(
         let container = work.request.container();
         let filename = format!("{}.{container}", work.output_id);
         let output = st.outputs_dir().join(&filename);
+        if attempt > 1 {
+            // A retried attempt reuses output_id. Clear a file left by the
+            // interrupted attempt so the encoder does not fail with "raster
+            // output already exists" and never publishes it.
+            if tokio::fs::remove_file(&output).await.is_ok() {
+                let _ = st.db.revoke_output_access(&work.output_id).await;
+            }
+        }
         let published = Arc::new(AtomicBool::new(false));
         let success = Arc::new(AtomicBool::new(false));
         let published_work = published.clone();

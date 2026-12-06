@@ -237,6 +237,18 @@ impl Library {
             .cloned()
     }
 
+    /// Case-insensitive filename lookup. Filesystems used for development can
+    /// be case-insensitive, so a case variant must still resolve to the owned
+    /// entry (and therefore through its authorization checks).
+    pub async fn get_by_filename_case_insensitive(&self, filename: &str) -> Option<MediaEntry> {
+        self.entries
+            .lock()
+            .await
+            .iter()
+            .find(|entry| entry.filename.eq_ignore_ascii_case(filename))
+            .cloned()
+    }
+
     /// Move a legacy flat source into its Space-owned directory and persist
     /// the new key as one recoverable operation. A failed library save moves
     /// the file back before returning the error.
@@ -501,6 +513,23 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, "b"); // created_at 200 -> newest first
         assert_eq!(list[1].id, "a");
+    }
+
+    #[tokio::test]
+    async fn filename_lookup_can_be_case_insensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().to_path_buf();
+        let lib = Library::load(storage.clone()).await;
+        touch(&storage, "source", "Clip.MP4").await;
+        lib.add(entry("clip", "source", "Clip.MP4", 1)).await;
+        assert!(lib.get_by_filename("clip.mp4").await.is_none());
+        assert_eq!(
+            lib.get_by_filename_case_insensitive("clip.mp4")
+                .await
+                .expect("case-insensitive lookup")
+                .id,
+            "clip"
+        );
     }
 
     #[tokio::test]

@@ -496,9 +496,41 @@ async fn composition_render_rejects_path_like_source_ids_before_enqueue() {
     assert_api_error(&body, "invalid_json");
 }
 
+// Keep work pending while the HTTP assertions compare dedupe identities.
+async fn hold_new_jobs(state: &AppState) -> sqlx::SqliteConnection {
+    use sqlx::Connection;
+    let mut connection = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(state.storage.join("app.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER hold_test_jobs AFTER INSERT ON job_outbox BEGIN
+         UPDATE job_outbox SET available_at = 9223372036854775807 WHERE job_id = NEW.job_id;
+         END",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection
+}
+
+async fn release_held_jobs(state: &AppState, connection: &mut sqlx::SqliteConnection) {
+    sqlx::query("DROP TRIGGER hold_test_jobs")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE job_outbox SET available_at = 0")
+        .execute(connection)
+        .await
+        .unwrap();
+    resume_pending_jobs(state).await;
+}
+
 #[tokio::test]
 async fn duplicate_import_reuses_job_and_failed_actions_are_audited() {
     let (state, _d) = make_state(true, true).await;
+    let mut held = hold_new_jobs(&state).await;
     let app = router(state.clone());
     let request = json!({ "url": "http://127.0.0.1/private?token=CANARY" });
 
@@ -508,6 +540,7 @@ async fn duplicate_import_reuses_job_and_failed_actions_are_audited() {
     assert_eq!(second_status, StatusCode::ACCEPTED);
     assert_eq!(first["jobId"], second["jobId"]);
     let id = first["jobId"].as_str().unwrap();
+    release_held_jobs(&state, &mut held).await;
     assert_eq!(poll_terminal(&app, id).await["status"], "error");
 
     let (status, failed, _) = send(&app, get("/api/jobs/failed")).await;
@@ -865,7 +898,8 @@ async fn color_grade_unknown_well_formed_lut_fails_before_source_lookup() {
 #[tokio::test]
 async fn color_grade_zero_intensity_lut_bypasses_asset_resolution() {
     let (state, _storage) = make_state(true, true).await;
-    let app = router(state);
+    let mut held = hold_new_jobs(&state).await;
+    let app = router(state.clone());
     let source_id = "missing-source-after-zero-lut";
 
     let (status, queued, _) = send(
@@ -881,11 +915,6 @@ async fn color_grade_zero_intensity_lut_bypasses_asset_resolution() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let id = queued["jobId"].as_str().expect("edit should be enqueued");
-    let job = poll_terminal(&app, id).await;
-    assert_eq!(job["status"], "error");
-    assert!(job["error"].as_str().unwrap().contains(source_id));
-    assert!(!job["error"].as_str().unwrap().contains("LUT"));
-
     let (plain_status, plain, _) = send(
         &app,
         post_json("/api/edit", json!({ "videoId": source_id })),
@@ -893,11 +922,17 @@ async fn color_grade_zero_intensity_lut_bypasses_asset_resolution() {
     .await;
     assert_eq!(plain_status, StatusCode::ACCEPTED);
     assert_eq!(plain["jobId"], queued["jobId"]);
+    release_held_jobs(&state, &mut held).await;
+    let job = poll_terminal(&app, id).await;
+    assert_eq!(job["status"], "error");
+    assert!(job["error"].as_str().unwrap().contains(source_id));
+    assert!(!job["error"].as_str().unwrap().contains("LUT"));
 }
 
 #[tokio::test]
 async fn audio_only_exports_canonicalize_video_grading_before_validation_and_dedupe() {
     let (state, _storage) = make_state(true, true).await;
+    let _held = hold_new_jobs(&state).await;
     let app = router(state);
     for format in ["mp3", "wav"] {
         let (first_status, first, _) = send(

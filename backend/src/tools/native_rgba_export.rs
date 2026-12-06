@@ -174,7 +174,10 @@ pub struct RasterVideoSpec {
     pub staging_bytes: u64,
 }
 impl RasterVideoSpec {
-    pub fn validate(self) -> Result<()> {
+    /// Validate shape, clock and admission range without charging temporary
+    /// raw storage. Streaming/native-intra encoders never materialize the whole
+    /// raw sequence and must not be rejected by the file-based budget.
+    pub fn validate_surface(self) -> Result<()> {
         GroupSurface::transparent(self.width, self.height)?;
         ensure!(
             self.frame_rate.numerator > 0 && self.frame_rate.denominator > 0,
@@ -193,17 +196,34 @@ impl RasterVideoSpec {
             self.staging_bytes > 0 && self.staging_bytes <= 64 * 1024 * 1024 * 1024,
             "invalid raster staging budget"
         );
-        let bytes = (self.width as u64)
+        self.time_us(self.frames - 1)?;
+        Ok(())
+    }
+
+    /// Bytes a full raw sequence would occupy for this spec.
+    pub fn raw_bytes(self) -> Result<u64> {
+        (self.width as u64)
             .checked_mul(self.height as u64)
             .and_then(|v| v.checked_mul(4))
             .and_then(|v| v.checked_mul(self.frames))
-            .context("raster byte size overflow")?;
+            .context("raster byte size overflow")
+    }
+
+    /// Charge the admission budget for the full raw sequence. Callers that
+    /// already validated the surface use this alone so a large canvas is not
+    /// allocated twice.
+    pub fn validate_staging(self) -> Result<()> {
         ensure!(
-            bytes <= self.staging_bytes,
+            self.raw_bytes()? <= self.staging_bytes,
             "raster export exceeds staging budget"
         );
-        self.time_us(self.frames - 1)?;
         Ok(())
+    }
+
+    /// Validate shape and the raw staging budget together.
+    pub fn validate(self) -> Result<()> {
+        self.validate_surface()?;
+        self.validate_staging()
     }
     pub fn time_us(self, index: u64) -> Result<u64> {
         ensure!(
@@ -232,7 +252,7 @@ impl RasterVideoSpec {
         self.audio_frames_at_rate(48000)
     }
     pub fn audio_frames_at_rate(self, rate: u32) -> Result<u64> {
-        self.validate()?;
+        self.validate_surface()?;
         ensure!(
             (8000..=192000).contains(&rate),
             "unsupported raster audio rate"
@@ -542,7 +562,7 @@ where
     F: FnMut(u64, u64) -> Fut,
     Fut: Future<Output = Result<GroupSurface>>,
 {
-    spec.validate()?;
+    spec.validate_surface()?;
     ensure!(
         h264_level.is_none()
             || matches!(
@@ -808,6 +828,10 @@ where
         ))
         .await;
     }
+    // The remaining encoders materialize the full raw sequence first; charge
+    // the admission budget before creating or writing that file. The surface
+    // was validated once above; do not allocate it again.
+    spec.validate_staging()?;
     ensure!(
         !matches!(
             encoding,
@@ -1583,6 +1607,15 @@ mod tests {
         assert!(value.validate().is_err());
         value.frame_rate.numerator = 0;
         assert!(value.time_us(0).is_err());
+    }
+    #[test]
+    fn surface_validation_does_not_charge_streaming_staging() {
+        let mut value = spec();
+        value.frames = 10_000;
+        value.staging_bytes = 16;
+        assert!(value.validate_surface().is_ok());
+        assert!(value.validate_staging().is_err());
+        assert!(value.validate().is_err());
     }
     #[tokio::test]
     async fn actual_ffv1_preserves_frames_alpha_and_cleans_staging() {

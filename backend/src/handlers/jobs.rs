@@ -55,21 +55,6 @@ pub(super) async fn dispatch_job(state: &AppState, job_id: &str) {
             return;
         }
     };
-    let snapshot = match state.db.load_job(job_id).await {
-        Ok(Some(job)) => job,
-        Ok(None) => {
-            tracing::error!(
-                job.id = job_id,
-                "claimed outbox job has no durable snapshot"
-            );
-            return;
-        }
-        Err(error) => {
-            tracing::error!(job.id = job_id, %error, "reload claimed job snapshot");
-            return;
-        }
-    };
-    state.replace_job(snapshot).await;
     let token = state.register_cancel(job_id).await;
     let result = (|| -> anyhow::Result<()> {
         match envelope.kind {

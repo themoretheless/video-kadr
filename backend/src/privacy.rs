@@ -101,10 +101,24 @@ fn is_sensitive_json_key(key: &str) -> bool {
 }
 
 fn next_http_url(input: &str) -> Option<usize> {
-    [input.find("https://"), input.find("http://")]
-        .into_iter()
-        .flatten()
-        .min()
+    // Schemes are case-insensitive; scan bytes directly so redacting a long
+    // message with many URLs does not allocate a lowercase copy each time.
+    const HTTPS: &[u8] = b"https://";
+    const HTTP: &[u8] = b"http://";
+    let bytes = input.as_bytes();
+    bytes.iter().enumerate().find_map(|(index, byte)| {
+        if !byte.eq_ignore_ascii_case(&b'h') {
+            return None;
+        }
+        let rest = &bytes[index..];
+        [HTTP, HTTPS]
+            .iter()
+            .any(|scheme| {
+                rest.get(..scheme.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            })
+            .then_some(index)
+    })
 }
 
 fn redact_absolute_paths(input: &str) -> String {
@@ -176,6 +190,16 @@ mod tests {
         );
         assert!(!safe.contains("CANARY"));
         assert!(!safe.contains("SECOND"));
+    }
+
+    #[test]
+    fn text_redaction_is_case_insensitive_for_schemes() {
+        let safe = redact_text(
+            "failed HTTPS://alice:secret@example.com/video?token=CANARY and Http://host/b?signature=SECOND",
+        );
+        assert!(!safe.contains("CANARY"), "{safe}");
+        assert!(!safe.contains("SECOND"), "{safe}");
+        assert!(!safe.contains("alice"), "{safe}");
     }
 
     #[test]

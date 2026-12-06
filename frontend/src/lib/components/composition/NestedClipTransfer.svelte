@@ -22,7 +22,7 @@
   import {authState} from '$lib/state/auth.svelte'
   import { listenMany, eventListener } from '../../../composables/globalListeners'
   import { shortcutCommandForEvent, shortcutState, shortcutLabel } from '$lib/state/shortcuts.svelte'
-  import { nestedComposition, nestedHistory, nestedPlayback, freezeNestedVideoClip, stepNestedConcatKey, clearNestedConcatKeys, quickPoseNestedClips, mergeNestedCaptionClips, moveNestedClips, removeNestedClips, trimNestedClipEnds, trimNestedClipStarts, editNestedClipLinks, splitNestedClips, replaceNestedMedia, switchNestedMediaVersion, duplicateNestedClips, copyNestedClips, nestedClipboard, copyNestedSelectionToClipboard, pasteNestedClipboard, cutNestedSelectionToClipboard, undoNestedComposition, redoNestedComposition, importNestedClipboardText } from '$lib/state/nestedComposition.svelte'
+  import { nestedComposition, nestedHistory, nestedPlayback, consolidateNestedClips, freezeNestedVideoClip, stepNestedConcatKey, clearNestedConcatKeys, quickPoseNestedClips, mergeNestedCaptionClips, moveNestedClips, removeNestedClips, trimNestedClipEnds, trimNestedClipStarts, editNestedClipLinks, splitNestedClips, replaceNestedMedia, switchNestedMediaVersion, duplicateNestedClips, copyNestedClips, nestedClipboard, copyNestedSelectionToClipboard, pasteNestedClipboard, cutNestedSelectionToClipboard, undoNestedComposition, redoNestedComposition, importNestedClipboardText } from '$lib/state/nestedComposition.svelte'
   import type { WireCompositionTrack } from '$lib/composition/types'
   import { nativeClipEnd } from '$lib/composition/nativeClipInsert'
   import { pasteNativeCaptionTracks } from '$lib/composition/nativeCaptionClipboard'
@@ -205,6 +205,18 @@
     if(disabled||nestedHistory.busy||!target||!authState.token)return
     const still=await freezeNestedVideoClip(authState.token,scope,target.id)
     if(still&&active===scope&&JSON.stringify(selected)===selection){selected=[still];void loadLibrary()}
+  }
+  const consolidationTrack = $derived(selected.length >= 2 && tracks.find(track =>
+    track.kind === 'video' && !track.hidden && !track.locked
+      && selected.every(id => track.clips.some(clip => clip.id === id && clip.enabled)),
+  ))
+  async function consolidateSelection() {
+    const token = authState.token, scope = active, ids = [...selected]
+    if (!token || rippleBlocked || !consolidationTrack) return
+    const survivor = await consolidateNestedClips(token, scope, ids, () => {
+      if (authState.token !== token || active !== scope || JSON.stringify(selected) !== JSON.stringify(ids)) throw new Error('Выделение изменилось')
+    })
+    if (survivor) { selected = [survivor]; void loadLibrary() }
   }
   const enhancementTarget=$derived.by(()=>{if(selected.length!==1)return undefined;for(const track of tracks){if(track.kind!=='image')continue;const clip=track.clips.find(clip=>clip.id===selected[0]);if(!clip)continue;const source=project?.compositions[active]?.content.sources[clip.sourceId];if(source?.kind==='image')return {clipId:clip.id,source}}return undefined})
   const videoEnhancementTarget=$derived.by(()=>{
@@ -506,6 +518,7 @@
       <button class="btn ghost sm" type="button" onclick={()=>{nestedClipboard.value=null}}>Очистить буфер клипов</button>
     {/if}
     <button class="btn ghost sm" type="button" disabled={crossCopyReason !== null} title={crossCopyReason ?? undefined} onclick={() => void copyNestedClips(active, destination, selected, Math.round(seconds*1000000), targets)}>Копировать в выбранный таймлайн</button>
+    <button class="btn ghost sm" type="button" disabled={rippleBlocked || !authState.token || !consolidationTrack} onclick={() => void consolidateSelection()}>Собрать клипы в видео</button>
     <button class="btn ghost sm" type="button" disabled={disabled || nestedHistory.busy || selected.length < 2} onclick={() => void keepKeyboardFocus(()=>mergeNestedCaptionClips(active,selected))}>Объединить субтитры вложенной композиции</button>
     {#if styleChoices.length >= 2 && styleChoices.length === selected.length}
       <label>Оформление из реплики

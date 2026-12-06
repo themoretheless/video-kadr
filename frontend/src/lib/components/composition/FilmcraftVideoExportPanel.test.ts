@@ -167,9 +167,9 @@ it('clears a previous download when a historical job loses source permission', a
   expect(button('Экспортировать видео без звука').disabled).toBe(false)
 })
 
-it('retries an eligible historical failure using its persisted job id rather than current editor settings', async () => {
-  vi.mocked(listFilmcraftVideoJobs).mockResolvedValue({ jobs: [{ jobId: 'old-failed', createdAt: 1, job: { id: 'old-failed', status: 'error', errorKind: 'storage' } }], nextCursor: null })
-  vi.mocked(getFilmcraftVideoJob).mockResolvedValueOnce({ id: 'old-failed', status: 'error', errorKind: 'storage', error: 'Временный сбой' }).mockResolvedValue({ id: 'old-failed', status: 'done', result: { id } })
+it('resumes an interrupted historical export using its persisted job id', async () => {
+  vi.mocked(listFilmcraftVideoJobs).mockResolvedValue({ jobs: [{ jobId: 'old-failed', createdAt: 1, job: { id: 'old-failed', status: 'interrupted', errorKind: 'interrupted' } }], nextCursor: null })
+  vi.mocked(getFilmcraftVideoJob).mockResolvedValueOnce({ id: 'old-failed', status: 'interrupted', errorKind: 'interrupted', error: 'Экспорт прерван' }).mockResolvedValue({ id: 'old-failed', status: 'done', result: { id } })
   vi.mocked(retryFilmcraftVideoJob).mockResolvedValue({ jobId: 'old-failed', status: 'pending' })
   await open()
   await vi.waitFor(() => expect(document.querySelector('[aria-label="Открыть экспорт old-failed"]')).not.toBeNull())
@@ -181,7 +181,7 @@ it('retries an eligible historical failure using its persisted job id rather tha
   expect(startFilmcraftVideoJob).not.toHaveBeenCalled()
 })
 it('surfaces retry-policy refusal and preserves the failed selection', async () => {
-  vi.mocked(getFilmcraftVideoJob).mockResolvedValue({ id: 'job', status: 'error', errorKind: 'timeout', error: 'Таймаут' })
+  vi.mocked(getFilmcraftVideoJob).mockResolvedValue({ id: 'job', status: 'interrupted', errorKind: 'interrupted', error: 'Экспорт прерван' })
   vi.mocked(retryFilmcraftVideoJob).mockRejectedValue(new Error('Лимит попыток исчерпан'))
   await open(); button('Экспортировать видео без звука').click()
   await vi.waitFor(() => expect(button('Повторить видеоэкспорт')).toBeDefined())
@@ -189,10 +189,10 @@ it('surfaces retry-policy refusal and preserves the failed selection', async () 
   await vi.waitFor(() => expect(document.querySelector('[role=alert]')?.textContent).toContain('Лимит попыток исчерпан'))
   expect(button('Повторить видеоэкспорт').disabled).toBe(false)
 })
-it('does not offer retry for input validation or permission failures', async () => {
-  vi.mocked(getFilmcraftVideoJob).mockResolvedValue({ id: 'job', status: 'error', errorKind: 'validation', error: 'Неверный источник' })
+it.each(['validation', 'permission', 'timeout', 'storage'])('does not offer retry for a terminal %s failure', async (errorKind) => {
+  vi.mocked(getFilmcraftVideoJob).mockResolvedValue({ id: 'job', status: 'error', errorKind, error: 'Экспорт завершился ошибкой' })
   await open(); button('Экспортировать видео без звука').click()
-  await vi.waitFor(() => expect(document.querySelector('[role=alert]')?.textContent).toContain('Неверный источник'))
+  await vi.waitFor(() => expect(document.querySelector('[role=alert]')?.textContent).toContain('Экспорт завершился ошибкой'))
   expect(button('Повторить видеоэкспорт')).toBeUndefined()
 })
 

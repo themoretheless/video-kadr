@@ -127,8 +127,10 @@
   })
   const customFilename = $derived(job?.status === 'done' && job.result && typeof job.result === 'object'
     && 'downloadName' in job.result && typeof job.result.downloadName === 'string' ? job.result.downloadName : '')
-  const canRetry = $derived(job && (job.status === 'error' || job.status === 'interrupted') &&
-    ['timeout', 'tool_unavailable', 'process_exit', 'storage', 'interrupted'].includes(job.errorKind ?? ''))
+  // Manual retry is only meaningful while the job still keeps its request
+  // payload and the retry policy has budget. A terminal error has already
+  // exhausted the policy; re-submitting the export is the recovery path.
+  const canRetry = $derived(!!job && job.status === 'interrupted' && job.errorKind === 'interrupted')
   const outputId = $derived(job?.status === 'done' && job.result && typeof job.result === 'object' &&
     'id' in job.result && typeof job.result.id === 'string' ? job.result.id : '')
   $effect(() => {
